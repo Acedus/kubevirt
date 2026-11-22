@@ -831,7 +831,7 @@ var _ = Describe("Backup Controller", func() {
 			Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
 		})
 
-		It("should release its claim when deleted before it started", func() {
+		DescribeTable("should abort and release its claim when deleted before it started", func(abortErr error) {
 			vmi := createVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus = &v1.VirtualMachineInstanceBackupStatus{
 				BackupName: backupName,
@@ -841,6 +841,12 @@ var _ = Describe("Backup Controller", func() {
 			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.DeletionTimestamp = new(metav1.Now())
 
+			vmiInterface.EXPECT().
+				Backup(gomock.Any(), vmName, gomock.Any()).
+				DoAndReturn(func(ctx context.Context, name string, options *backupv1.BackupOptions) error {
+					Expect(options.Cmd).To(Equal(backupv1.Abort))
+					return abortErr
+				})
 			vmiInterface.EXPECT().
 				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
 				DoAndReturn(func(ctx context.Context, name string, patchType types.PatchType, patchBytes []byte, opts metav1.PatchOptions, subresources ...string) (*v1.VirtualMachineInstance, error) {
@@ -853,7 +859,10 @@ var _ = Describe("Backup Controller", func() {
 			failedCond := meta.FindStatusCondition(backupCopy.Status.Conditions, string(backupv1.ConditionFailed))
 			Expect(failedCond).NotTo(BeNil())
 			Expect(failedCond.Reason).To(Equal(backupv1.ReasonDeletedDuringInit))
-		})
+		},
+			Entry("when the abort succeeds", nil),
+			Entry("when the launcher rejects the abort", fmt.Errorf("could not find ongoing backup")),
+		)
 	})
 
 	Context("another backup's status on the VMI", func() {

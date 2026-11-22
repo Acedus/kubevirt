@@ -519,6 +519,11 @@ func (ctrl *VMBackupController) reconcileStart(backup *backupv1.VirtualMachineBa
 		if !vmiExists {
 			return ctrl.removeBackupFinalizer(backup)
 		}
+		if ownsBackupStatus(getBackupStatus(vmi), backup) {
+			if err := ctrl.sendAbort(backup, vmi); err != nil {
+				log.Log.Object(backup).Reason(err).Warning("Failed to abort a backup deleted before its start was recorded")
+			}
+		}
 		done, err := ctrl.cleanupVMIState(backup, vmi)
 		if err != nil {
 			return err
@@ -748,16 +753,20 @@ func (ctrl *VMBackupController) startBackup(backup *backupv1.VirtualMachineBacku
 }
 
 func (ctrl *VMBackupController) abort(backup *backupv1.VirtualMachineBackup, vmi *v1.VirtualMachineInstance) error {
+	if err := ctrl.sendAbort(backup, vmi); err != nil {
+		return err
+	}
+	ctrl.setAborting(backup)
+	return nil
+}
+
+func (ctrl *VMBackupController) sendAbort(backup *backupv1.VirtualMachineBackup, vmi *v1.VirtualMachineInstance) error {
 	backupOptions := &backupv1.BackupOptions{
 		BackupName:      backup.Name,
 		Cmd:             backupv1.Abort,
 		BackupStartTime: &backup.CreationTimestamp,
 	}
-	if err := ctrl.client.VirtualMachineInstance(vmi.Namespace).Backup(context.Background(), vmi.Name, backupOptions); err != nil {
-		return err
-	}
-	ctrl.setAborting(backup)
-	return nil
+	return ctrl.client.VirtualMachineInstance(vmi.Namespace).Backup(context.Background(), vmi.Name, backupOptions)
 }
 
 func generateFinalizerPatch(test, replace []string) ([]byte, error) {
