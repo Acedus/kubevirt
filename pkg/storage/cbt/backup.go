@@ -73,6 +73,7 @@ const (
 	trackerDeletingMsg            = "tracker %s is being deleted"
 	invalidBackupModeMsg          = "invalid backup mode: %s"
 	vmMigrationInProgressMsg      = "vm %s is currently migrating, waiting for migration to complete before starting backup"
+	anotherBackupInProgressMsg    = "another backup %s is in progress on the VM"
 )
 
 var (
@@ -487,6 +488,13 @@ func (ctrl *VMBackupController) sync(backup *backupv1.VirtualMachineBackup) erro
 	}
 
 	backupStatus := getBackupStatus(vmi)
+	if backupStatus != nil && !ownsBackupStatus(backupStatus, backup) {
+		if backup.Status.StartTimestamp == nil && !backupDeleting {
+			setInitializing(backup, fmt.Sprintf(anotherBackupInProgressMsg, backupStatus.BackupName))
+			return nil
+		}
+		backupStatus = nil
+	}
 
 	switch {
 	case backupStatus != nil && backupStatus.Completed:
@@ -941,12 +949,22 @@ func (ctrl *VMBackupController) verifyVMIEligibleForBackup(vmi *v1.VirtualMachin
 	return ""
 }
 
-func (ctrl *VMBackupController) removeSourceBackupInProgress(vmi *v1.VirtualMachineInstance) error {
-	if !hasVMIBackupStatus(vmi) {
+func ownsBackupStatus(status *v1.VirtualMachineInstanceBackupStatus, backup *backupv1.VirtualMachineBackup) bool {
+	if status == nil || status.BackupName != backup.Name {
+		return false
+	}
+	return status.StartTimestamp == nil || status.StartTimestamp.Equal(&backup.CreationTimestamp)
+}
+
+func (ctrl *VMBackupController) removeSourceBackupInProgress(vmi *v1.VirtualMachineInstance, backup *backupv1.VirtualMachineBackup) error {
+	backupStatus := getBackupStatus(vmi)
+	if !ownsBackupStatus(backupStatus, backup) {
 		return nil
 	}
 
 	patchBytes, err := patch.New(
+		patch.WithTest("/status/changedBlockTracking/backupStatus/backupName", backupStatus.BackupName),
+		patch.WithTest("/status/changedBlockTracking/backupStatus/startTimestamp", backupStatus.StartTimestamp),
 		patch.WithRemove("/status/changedBlockTracking/backupStatus"),
 	).GeneratePayload()
 	if err != nil {
@@ -1092,7 +1110,7 @@ func (ctrl *VMBackupController) cleanupVMIState(backup *backupv1.VirtualMachineB
 		return false, nil
 	}
 
-	if err := ctrl.removeSourceBackupInProgress(vmi); err != nil {
+	if err := ctrl.removeSourceBackupInProgress(vmi, backup); err != nil {
 		return false, err
 	}
 
