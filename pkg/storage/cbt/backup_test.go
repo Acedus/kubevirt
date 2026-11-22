@@ -791,6 +791,71 @@ var _ = Describe("Backup Controller", func() {
 		Expect(failedCond.Message).To(ContainSubstring("VMI backup status was lost"))
 	})
 
+	Context("claiming the VMI", func() {
+		BeforeEach(func() {
+			controller.vmStore.Add(createVM(vmName))
+			controller.pvcStore.Add(createPVC(pvcName))
+		})
+
+		It("should claim the VMI before sending Start", func() {
+			vmi := createVMIWithPVCAttached()
+			controller.vmiStore.Add(vmi)
+			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
+
+			gomock.InOrder(
+				vmiInterface.EXPECT().
+					Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
+					Return(vmi, nil),
+				vmiInterface.EXPECT().
+					Backup(gomock.Any(), vmName, gomock.Any()).
+					Return(nil),
+			)
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
+		})
+
+		It("should send Start again when the VMI is claimed but the backup has not started", func() {
+			controller.vmiStore.Add(createInitializedVMI())
+			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
+
+			vmiInterface.EXPECT().
+				Backup(gomock.Any(), vmName, gomock.Any()).
+				Return(nil)
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(backupCopy.Status.StartTimestamp).ToNot(BeNil())
+		})
+
+		It("should release its claim when deleted before it started", func() {
+			vmi := createVMI()
+			vmi.Status.ChangedBlockTracking.BackupStatus = &v1.VirtualMachineInstanceBackupStatus{
+				BackupName: backupName,
+			}
+			controller.vmiStore.Add(vmi)
+			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
+			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
+			backup.DeletionTimestamp = new(metav1.Now())
+
+			vmiInterface.EXPECT().
+				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
+				DoAndReturn(func(ctx context.Context, name string, patchType types.PatchType, patchBytes []byte, opts metav1.PatchOptions, subresources ...string) (*v1.VirtualMachineInstance, error) {
+					Expect(string(patchBytes)).To(ContainSubstring(`{"op":"remove","path":"/status/changedBlockTracking/backupStatus"`))
+					return vmi, nil
+				})
+
+			backupCopy, err := syncBackup(backup)
+			Expect(err).ToNot(HaveOccurred())
+			failedCond := meta.FindStatusCondition(backupCopy.Status.Conditions, string(backupv1.ConditionFailed))
+			Expect(failedCond).NotTo(BeNil())
+			Expect(failedCond.Reason).To(Equal(backupv1.ReasonDeletedDuringInit))
+		})
+	})
+
 	Context("another backup's status on the VMI", func() {
 		const otherBackupName = "other-backup"
 
@@ -878,6 +943,7 @@ var _ = Describe("Backup Controller", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -912,6 +978,7 @@ var _ = Describe("Backup Controller", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -939,6 +1006,7 @@ var _ = Describe("Backup Controller", func() {
 				backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 				backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 				backup.Status = &backupv1.VirtualMachineBackupStatus{
+					StartTimestamp: new(metav1.Now()),
 					Conditions: []metav1.Condition{
 						newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 					},
@@ -1172,6 +1240,7 @@ var _ = Describe("Backup Controller", func() {
 				backup.DeletionTimestamp = &metav1.Time{Time: time.Now().Add(-*deletedAgo)}
 			}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -1211,6 +1280,7 @@ var _ = Describe("Backup Controller", func() {
 			backup := createBackupWithTracker(backupName, vmName, pvcName)
 			backup.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, backupv1.ReasonAborting, backupAborting),
 				},
@@ -1286,6 +1356,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should initiate cleanup if VMI stops running while progressing", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -1310,6 +1381,7 @@ var _ = Describe("Backup Controller", func() {
 		It("should fail backup when cleanup completes for a stopped VMI", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},
@@ -1339,7 +1411,7 @@ var _ = Describe("Backup Controller", func() {
 	})
 
 	Context("startBackup", func() {
-		It("should return error if updateSourceBackupInProgress fails", func() {
+		It("should not send Start when claiming the VMI fails", func() {
 			backup := createBackup(backupName, vmName, pvcName, backupv1.PushMode)
 			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{}
@@ -1351,9 +1423,6 @@ var _ = Describe("Backup Controller", func() {
 			pvc := createPVC(pvcName)
 			controller.pvcStore.Add(pvc)
 
-			vmiInterface.EXPECT().
-				Backup(gomock.Any(), vmName, gomock.Any()).
-				Return(nil)
 			vmiInterface.EXPECT().
 				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
 				Return(nil, fmt.Errorf("patch failed"))
@@ -1440,14 +1509,14 @@ var _ = Describe("Backup Controller", func() {
 				CheckpointName: pointer.P("other-checkpoint"),
 			}
 
-			err := controller.updateSourceBackupInProgress(vmi, backupName, metav1.Now())
+			err := controller.updateSourceBackupInProgress(vmi, createBackup(backupName, vmName, pvcName, backupv1.PushMode))
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("another backup"))
 			Expect(err.Error()).To(ContainSubstring("other-backup"))
 			Expect(err.Error()).To(ContainSubstring("already in progress"))
 		})
 
-		It("should successfully patch VMI to add backup status", func() {
+		It("should claim only a VMI with no backup status", func() {
 			vmi := createVMI()
 			vmi.Status.ChangedBlockTracking.BackupStatus = nil
 
@@ -1456,12 +1525,12 @@ var _ = Describe("Backup Controller", func() {
 				Patch(gomock.Any(), vmName, types.JSONPatchType, gomock.Any(), gomock.Any()).
 				DoAndReturn(func(ctx context.Context, name string, patchType types.PatchType, patchBytes []byte, opts metav1.PatchOptions, subresources ...string) (*v1.VirtualMachineInstance, error) {
 					patched = true
-					Expect(string(patchBytes)).To(ContainSubstring("backupStatus"))
+					Expect(string(patchBytes)).To(ContainSubstring(`{"op":"test","path":"/status/changedBlockTracking/backupStatus","value":null}`))
 					Expect(string(patchBytes)).To(ContainSubstring(backupName))
 					return vmi, nil
 				})
 
-			err := controller.updateSourceBackupInProgress(vmi, backupName, metav1.Now())
+			err := controller.updateSourceBackupInProgress(vmi, createBackup(backupName, vmName, pvcName, backupv1.PushMode))
 			Expect(err).ToNot(HaveOccurred())
 			Expect(patched).To(BeTrue())
 		})
@@ -1478,7 +1547,7 @@ var _ = Describe("Backup Controller", func() {
 				Patch(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Times(0)
 
-			err := controller.updateSourceBackupInProgress(vmi, backupName, metav1.Now())
+			err := controller.updateSourceBackupInProgress(vmi, createBackup(backupName, vmName, pvcName, backupv1.PushMode))
 			Expect(err).ToNot(HaveOccurred())
 		})
 	})
@@ -1905,6 +1974,7 @@ var _ = Describe("Backup Controller", func() {
 			backup.CreationTimestamp = metav1.Now()
 			backup.Finalizers = []string{backupv1.VirtualMachineBackupFinalizer}
 			backup.Status = &backupv1.VirtualMachineBackupStatus{
+				StartTimestamp: new(metav1.Now()),
 				Conditions: []metav1.Condition{
 					newCondition(string(backupv1.ConditionProgressing), metav1.ConditionTrue, "Progressing", ""),
 				},

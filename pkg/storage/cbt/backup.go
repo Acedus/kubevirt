@@ -499,7 +499,7 @@ func (ctrl *VMBackupController) sync(backup *backupv1.VirtualMachineBackup) erro
 	switch {
 	case backupStatus != nil && backupStatus.Completed:
 		return ctrl.reconcileCompleted(backup, vmi, backupTracker, backupStatus)
-	case backupStatus != nil:
+	case backupStatus != nil && backup.Status.StartTimestamp != nil:
 		return ctrl.reconcileActive(backup, vmi, backupStatus, backupDeleting)
 	default:
 		return ctrl.reconcileStart(backup, vmi, vmiExists, backupTracker, backupDeleting, sourceName)
@@ -733,14 +733,14 @@ func (ctrl *VMBackupController) startBackup(backup *backupv1.VirtualMachineBacku
 		log.Log.Object(backup).Infof("Setting incremental backup from checkpoint: %s", backupTracker.Status.LatestCheckpoint.Name)
 	}
 
+	if err := ctrl.updateSourceBackupInProgress(vmi, backup); err != nil {
+		return fmt.Errorf("failed to update source backup in progress: %w", err)
+	}
+
 	if err := ctrl.client.VirtualMachineInstance(vmi.Namespace).Backup(context.Background(), vmi.Name, &backupOptions); err != nil {
 		return fmt.Errorf("failed to send Start backup command: %w", err)
 	}
 	log.Log.Object(backup).Infof("Started backup for VMI %s successfully", vmi.Name)
-
-	if err := ctrl.updateSourceBackupInProgress(vmi, backup.Name, backup.CreationTimestamp); err != nil {
-		return fmt.Errorf("failed to update source backup in progress: %w", err)
-	}
 
 	setProgressing(backup)
 	backup.Status.StartTimestamp = new(metav1.Now())
@@ -979,33 +979,26 @@ func (ctrl *VMBackupController) removeSourceBackupInProgress(vmi *v1.VirtualMach
 	return nil
 }
 
-func (ctrl *VMBackupController) updateSourceBackupInProgress(vmi *v1.VirtualMachineInstance, backupName string, creationTimestamp metav1.Time) error {
-	if hasVMIBackupStatus(vmi) {
-		if vmi.Status.ChangedBlockTracking.BackupStatus.BackupName != backupName {
+func (ctrl *VMBackupController) updateSourceBackupInProgress(vmi *v1.VirtualMachineInstance, backup *backupv1.VirtualMachineBackup) error {
+	if backupStatus := getBackupStatus(vmi); backupStatus != nil {
+		if !ownsBackupStatus(backupStatus, backup) {
 			return fmt.Errorf("another backup %s is already in progress, cannot start backup %s",
-				vmi.Status.ChangedBlockTracking.BackupStatus.BackupName, backupName)
+				backupStatus.BackupName, backup.Name)
 		}
 		return nil
 	}
 
-	var startTimestamp *metav1.Time
-	if !creationTimestamp.IsZero() {
-		startTimestamp = creationTimestamp.DeepCopy()
-	}
 	backupStatus := &v1.VirtualMachineInstanceBackupStatus{
-		BackupName:     backupName,
-		StartTimestamp: startTimestamp,
+		BackupName: backup.Name,
+	}
+	if !backup.CreationTimestamp.IsZero() {
+		backupStatus.StartTimestamp = backup.CreationTimestamp.DeepCopy()
 	}
 
-	patchSet := patch.New(
-		patch.WithTest("/status/changedBlockTracking/backupStatus", vmi.Status.ChangedBlockTracking.BackupStatus),
-	)
-	if vmi.Status.ChangedBlockTracking.BackupStatus == nil {
-		patchSet.AddOption(patch.WithAdd("/status/changedBlockTracking/backupStatus", backupStatus))
-	} else {
-		patchSet.AddOption(patch.WithReplace("/status/changedBlockTracking/backupStatus", backupStatus))
-	}
-	patchBytes, err := patchSet.GeneratePayload()
+	patchBytes, err := patch.New(
+		patch.WithTest("/status/changedBlockTracking/backupStatus", nil),
+		patch.WithAdd("/status/changedBlockTracking/backupStatus", backupStatus),
+	).GeneratePayload()
 	if err != nil {
 		return err
 	}
