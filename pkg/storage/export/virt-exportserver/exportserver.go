@@ -144,7 +144,7 @@ type readinessGate func() (string, bool)
 type nbdSource interface {
 	Serving(timeout time.Duration) error
 	Map(ctx context.Context, exportName, bitmapName string, offset, length uint64) iter.Seq2[nbdclient.Extent, error]
-	Read(ctx context.Context, exportName string, offset, length uint64, w io.Writer) error
+	Open(ctx context.Context, exportName string) (io.ReadSeekCloser, error)
 }
 
 type exportServer struct {
@@ -1092,18 +1092,55 @@ func (s *exportServer) backupDataHandler(exportName string) http.Handler {
 			length = l
 		}
 
-		w.Header().Set("Content-Type", "application/octet-stream")
-		err := s.nbdSource.Read(req.Context(), exportName, offset, length, flushWriter{w})
+		reader, err := s.nbdSource.Open(req.Context(), exportName)
 		if errors.Is(err, nbdclient.ErrNotServing) {
 			log.Log.Reason(err).Error(backupSourceUnavailable)
 			http.Error(w, backupSourceUnavailable, http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
-			log.Log.Reason(err).Errorf("Failed to read export %s", exportName)
-			panic(http.ErrAbortHandler)
+			writeServerError(w, err, "Failed to open export %s", exportName)
+			return
 		}
+		defer reader.Close()
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		serveSection(w, reader, exportName, offset, length)
 	})
+}
+
+// serveSection writes [offset, offset+length), or up to the end of the
+// export when length is zero.
+func serveSection(w http.ResponseWriter, reader io.ReadSeeker, exportName string, offset, length uint64) {
+	size, err := reader.Seek(0, io.SeekEnd)
+	if err != nil {
+		writeServerError(w, err, "Failed to size export %s", exportName)
+		return
+	}
+	if offset >= uint64(size) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+		http.Error(w, fmt.Sprintf("offset %d is beyond export size %d", offset, size), http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	if length == 0 || length > uint64(size)-offset {
+		length = uint64(size) - offset
+	}
+	if _, err := reader.Seek(int64(offset), io.SeekStart); err != nil {
+		writeServerError(w, err, "Failed to seek export %s", exportName)
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.FormatUint(length, 10))
+	if _, err := io.CopyN(w, reader, int64(length)); err != nil {
+		log.Log.Reason(err).Errorf("Failed to read export %s", exportName)
+		panic(http.ErrAbortHandler)
+	}
+}
+
+func writeServerError(w http.ResponseWriter, err error, format string, args ...any) {
+	errMsg := fmt.Sprintf(format, args...)
+	log.Log.Reason(err).Error(errMsg)
+	http.Error(w, errMsg, http.StatusInternalServerError)
 }
 
 func collectMapPage(extents iter.Seq2[nbdclient.Extent, error], pageSize int) ([]export.ExportMapExtent, *uint64, error) {
@@ -1124,18 +1161,4 @@ func collectMapPage(extents iter.Seq2[nbdclient.Extent, error], pageSize int) ([
 	}
 
 	return page, nil, nil
-}
-
-// flushWriter pushes each read chunk to the client instead of letting it sit
-// in the response buffer.
-type flushWriter struct {
-	w http.ResponseWriter
-}
-
-func (f flushWriter) Write(p []byte) (int, error) {
-	n, err := f.w.Write(p)
-	if flusher, ok := f.w.(http.Flusher); ok {
-		flusher.Flush()
-	}
-	return n, err
 }

@@ -397,12 +397,12 @@ func (r *offlineNBDRouter) Map(ctx context.Context, exportName, bitmapName strin
 	return client.Map(ctx, exportName, bitmapName, offset, length)
 }
 
-func (r *offlineNBDRouter) Read(ctx context.Context, exportName string, offset, length uint64, w io.Writer) error {
+func (r *offlineNBDRouter) Open(ctx context.Context, exportName string) (io.ReadSeekCloser, error) {
 	client, ok := r.clients[exportName]
 	if !ok {
-		return fmt.Errorf("unknown export %q", exportName)
+		return nil, fmt.Errorf("unknown export %q", exportName)
 	}
-	return client.Read(ctx, exportName, offset, length, w)
+	return client.Open(ctx, exportName)
 }
 
 // The data-file path baked into the overlay points at the virt-launcher mount,

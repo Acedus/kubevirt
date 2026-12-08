@@ -20,6 +20,7 @@
 package virtexportserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -31,6 +32,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -95,6 +97,7 @@ func newTestServer(token string) *exportServer {
 type fakeNBDSource struct {
 	servingErr error
 	mapErr     error
+	openErr    error
 	readErr    error
 	extents    []nbdclient.Extent
 	data       []byte
@@ -122,14 +125,31 @@ func (f *fakeNBDSource) Map(_ context.Context, exportName, bitmapName string, of
 	}
 }
 
-func (f *fakeNBDSource) Read(_ context.Context, exportName string, offset, length uint64, w io.Writer) error {
-	f.exportName, f.offset, f.length = exportName, offset, length
-	if f.readErr != nil {
-		return f.readErr
+func (f *fakeNBDSource) Open(_ context.Context, exportName string) (io.ReadSeekCloser, error) {
+	f.exportName = exportName
+	if f.openErr != nil {
+		return nil, f.openErr
 	}
-	_, err := w.Write(f.data)
-	return err
+	if f.readErr != nil {
+		return failingExportReader{Reader: bytes.NewReader(f.data), err: f.readErr}, nil
+	}
+	return fakeExportReader{bytes.NewReader(f.data)}, nil
 }
+
+type fakeExportReader struct {
+	*bytes.Reader
+}
+
+func (fakeExportReader) Close() error { return nil }
+
+type failingExportReader struct {
+	*bytes.Reader
+	err error
+}
+
+func (r failingExportReader) Read([]byte) (int, error) { return 0, r.err }
+
+func (failingExportReader) Close() error { return nil }
 
 var _ = Describe("exportserver", func() {
 	DescribeTable("should handle", func(vmURI string, vi *export.VolumeInfo, uri string) {
@@ -1079,7 +1099,7 @@ var _ = Describe("exportserver", func() {
 		)
 
 		It("should return 503 when the NBD server is not serving", func() {
-			server.nbdSource = &fakeNBDSource{readErr: fmt.Errorf("%w: connection refused", nbdclient.ErrNotServing)}
+			server.nbdSource = &fakeNBDSource{openErr: fmt.Errorf("%w: connection refused", nbdclient.ErrNotServing)}
 
 			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
 			rec := httptest.NewRecorder()
@@ -1088,7 +1108,17 @@ var _ = Describe("exportserver", func() {
 			Expect(rec.Code).To(Equal(http.StatusServiceUnavailable))
 		})
 
-		It("should stream the export with the right content type", func() {
+		It("should return 500 when the export cannot be opened", func() {
+			server.nbdSource = &fakeNBDSource{openErr: errors.New("open failed")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusInternalServerError))
+		})
+
+		It("should serve the whole export with its length and content type", func() {
 			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
 
 			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
@@ -1097,19 +1127,47 @@ var _ = Describe("exportserver", func() {
 
 			Expect(rec.Code).To(Equal(http.StatusOK))
 			Expect(rec.Header().Get("Content-Type")).To(Equal("application/octet-stream"))
+			Expect(rec.Header().Get("Content-Length")).To(Equal("13"))
 			Expect(rec.Body.String()).To(Equal("disk contents"))
 		})
 
-		It("should pass offset and length through", func() {
-			source := &fakeNBDSource{}
-			server.nbdSource = source
+		DescribeTable("should serve the requested section", func(query, expected string) {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
 
-			req := httptest.NewRequest(http.MethodGet, "/backup/data?offset=512&length=1024", nil)
-			server.backupDataHandler("disk0").ServeHTTP(httptest.NewRecorder(), req)
+			req := httptest.NewRequest(http.MethodGet, "/backup/data?"+query, nil)
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
 
-			Expect(source.exportName).To(Equal("disk0"))
-			Expect(source.offset).To(Equal(uint64(512)))
-			Expect(source.length).To(Equal(uint64(1024)))
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(rec.Header().Get("Content-Length")).To(Equal(strconv.Itoa(len(expected))))
+			Expect(rec.Body.String()).To(Equal(expected))
+		},
+			Entry("offset and length", "offset=5&length=4", "cont"),
+			Entry("offset to the end", "offset=5", "contents"),
+			Entry("length from the start", "length=4", "disk"),
+			Entry("length past the end", "offset=9&length=4096", "ents"),
+			Entry("zero length to the end", "offset=5&length=0", "contents"),
+		)
+
+		It("should abort the response when reading the section fails", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents"), readErr: errors.New("read failed")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data?offset=5&length=4", nil)
+			rec := httptest.NewRecorder()
+
+			Expect(func() { server.backupDataHandler("disk0").ServeHTTP(rec, req) }).
+				To(PanicWith(http.ErrAbortHandler))
+		})
+
+		It("should return 416 when the offset is beyond the export", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data?offset=13", nil)
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusRequestedRangeNotSatisfiable))
+			Expect(rec.Header().Get("Content-Range")).To(Equal("bytes */13"))
 		})
 
 		DescribeTable("should return 400 for invalid query parameters", func(query string) {
