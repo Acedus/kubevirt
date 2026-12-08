@@ -609,6 +609,137 @@ var _ = Describe("NBDClient", func() {
 			Expect(out.Len()).To(BeZero())
 		})
 	})
+	Context("Reader", func() {
+		type preadCall struct {
+			offset uint64
+			length int
+		}
+
+		type fakeExport struct {
+			content []byte
+			calls   []preadCall
+			err     error
+		}
+
+		preadOf := func(export *fakeExport) preadFn {
+			return func(buf []byte, offset uint64) error {
+				export.calls = append(export.calls, preadCall{offset: offset, length: len(buf)})
+				if export.err != nil {
+					return export.err
+				}
+				copy(buf, export.content[offset:])
+				return nil
+			}
+		}
+
+		readerOf := func(export *fakeExport, windowSize uint64) *reader {
+			return newReader(context.Background(), preadOf(export), uint64(len(export.content)), windowSize)
+		}
+
+		It("should serve the whole export in order", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+
+			Expect(io.ReadAll(readerOf(export, 4))).To(Equal(export.content))
+		})
+
+		It("should request one window at a time, clamping the last one", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+
+			_, err := io.ReadAll(readerOf(export, 4))
+
+			Expect(err).ToNot(HaveOccurred())
+			Expect(export.calls).To(Equal([]preadCall{
+				{offset: 0, length: 4},
+				{offset: 4, length: 4},
+				{offset: 8, length: 2},
+			}))
+		})
+
+		It("should align the request to the window for an unaligned read", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+			reader := readerOf(export, 4)
+			buf := make([]byte, 2)
+
+			_, err := reader.Seek(5, io.SeekStart)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(reader.Read(buf)).To(Equal(2))
+			Expect(buf).To(Equal([]byte("56")))
+			Expect(export.calls).To(Equal([]preadCall{{offset: 4, length: 4}}))
+		})
+
+		It("should serve consecutive reads inside a window from one request", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+			reader := readerOf(export, 8)
+			buf := make([]byte, 1)
+
+			Expect(reader.Read(buf)).To(Equal(1))
+			Expect(reader.Read(buf)).To(Equal(1))
+
+			Expect(buf).To(Equal([]byte("1")))
+			Expect(export.calls).To(HaveLen(1))
+		})
+
+		It("should report the export size on a seek to the end", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+
+			Expect(readerOf(export, 4).Seek(0, io.SeekEnd)).To(BeEquivalentTo(10))
+		})
+
+		It("should seek relative to the current position", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+			reader := readerOf(export, 4)
+			buf := make([]byte, 1)
+
+			_, err := reader.Seek(2, io.SeekStart)
+			Expect(err).ToNot(HaveOccurred())
+			_, err = reader.Seek(3, io.SeekCurrent)
+			Expect(err).ToNot(HaveOccurred())
+
+			Expect(reader.Read(buf)).To(Equal(1))
+			Expect(buf).To(Equal([]byte("5")))
+		})
+
+		It("should return EOF at the end of the export without reading", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+			reader := readerOf(export, 4)
+
+			_, err := reader.Seek(0, io.SeekEnd)
+			Expect(err).ToNot(HaveOccurred())
+
+			_, err = reader.Read(make([]byte, 4))
+
+			Expect(err).To(MatchError(io.EOF))
+			Expect(export.calls).To(BeEmpty())
+		})
+
+		It("should reject a seek to a negative position", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+
+			_, err := readerOf(export, 4).Seek(-1, io.SeekStart)
+
+			Expect(err).To(MatchError(ContainSubstring("negative position")))
+		})
+
+		It("should report a failing pread", func() {
+			export := &fakeExport{content: []byte("0123456789"), err: errors.New("disk error")}
+
+			_, err := io.ReadAll(readerOf(export, 4))
+
+			Expect(err).To(MatchError(ContainSubstring("pread failed at offset 0")))
+		})
+
+		It("should stop when the context is canceled", func() {
+			export := &fakeExport{content: []byte("0123456789")}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			_, err := io.ReadAll(newReader(ctx, preadOf(export), uint64(len(export.content)), 4))
+
+			Expect(err).To(MatchError(context.Canceled))
+			Expect(export.calls).To(BeEmpty())
+		})
+	})
 })
 
 type failingWriter struct{}

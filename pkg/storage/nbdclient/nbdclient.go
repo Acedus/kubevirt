@@ -436,6 +436,125 @@ func readChunks(ctx context.Context, pread preadFn, w io.Writer, chunks []readCh
 	return nil
 }
 
+type reader struct {
+	ctx        context.Context
+	handle     *libnbd.Libnbd
+	pread      preadFn
+	size       uint64
+	pos        uint64
+	windowSize uint64
+	window     []byte
+	windowOff  uint64
+	windowLen  uint64
+}
+
+func newReader(ctx context.Context, pread preadFn, size, windowSize uint64) *reader {
+	return &reader{
+		ctx:        ctx,
+		pread:      pread,
+		size:       size,
+		windowSize: windowSize,
+	}
+}
+
+func (c *NBDClient) Open(ctx context.Context, exportName string) (io.ReadSeekCloser, error) {
+	l, err := libnbd.Create()
+	if err != nil {
+		return nil, fmt.Errorf("failed to create libnbd handle: %w", err)
+	}
+
+	if err := c.connect(l, exportName); err != nil {
+		l.Close()
+		return nil, err
+	}
+
+	size, err := l.GetSize()
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("failed to get export size: %w", err)
+	}
+
+	pread := func(buf []byte, offset uint64) error {
+		return l.Pread(buf, offset, nil)
+	}
+	r := newReader(ctx, pread, size, maxReadChunkSize)
+	r.handle = l
+
+	return r, nil
+}
+
+func (r *reader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.pos >= r.size {
+		return 0, io.EOF
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	if r.pos < r.windowOff || r.pos >= r.windowOff+r.windowLen {
+		if err := r.fillWindow(); err != nil {
+			return 0, err
+		}
+	}
+
+	n := copy(p, r.window[r.pos-r.windowOff:r.windowLen])
+	r.pos += uint64(n)
+
+	return n, nil
+}
+
+// fillWindow reads the window-aligned span holding pos, because a request
+// that is not aligned to the export's minimum block size is rejected.
+func (r *reader) fillWindow() error {
+	if r.window == nil {
+		r.window = make([]byte, r.windowSize)
+	}
+	offset := r.pos - r.pos%r.windowSize
+	length := min(r.windowSize, r.size-offset)
+
+	r.windowLen = 0
+	if err := r.pread(r.window[:length], offset); err != nil {
+		return fmt.Errorf("pread failed at offset %d: %w", offset, err)
+	}
+	r.windowOff, r.windowLen = offset, length
+
+	return nil
+}
+
+func (r *reader) Seek(offset int64, whence int) (int64, error) {
+	var abs int64
+	switch whence {
+	case io.SeekStart:
+		abs = offset
+	case io.SeekCurrent:
+		abs = int64(r.pos) + offset
+	case io.SeekEnd:
+		abs = int64(r.size) + offset
+	default:
+		return 0, fmt.Errorf("invalid whence %d", whence)
+	}
+	if abs < 0 {
+		return 0, fmt.Errorf("invalid seek to negative position %d", abs)
+	}
+	r.pos = uint64(abs)
+
+	return abs, nil
+}
+
+func (r *reader) Close() error {
+	if r.handle == nil {
+		return nil
+	}
+	if err := r.handle.Close(); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 // Serving reports whether an NBD server accepts connections on the socket.
 // QEMU both creates and removes the socket around serving a backup, so
 // connecting to it is enough to tell.
