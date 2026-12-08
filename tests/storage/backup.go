@@ -2034,12 +2034,63 @@ func verifyPullEndpointsWithDataCheck(virtClient kubecli.KubevirtClient, vmbacku
 		Expect(dataOut).To(ContainSubstring(expectedPattern), "Exported data pattern mismatch")
 	}
 
+	verifyDataEndpointRanges(pod, filepath.Join(caCertPath, caBundleKey),
+		fmt.Sprintf("%s?x-kubevirt-export-token=%s", curlVolume.DataEndpoint, token),
+		offset, length, expectedPattern)
+
 	By("Cleaning up downloader pod and configmap")
 	err = virtClient.CoreV1().Pods(pod.Namespace).Delete(context.Background(), pod.Name, metav1.DeleteOptions{})
 	Expect(err).ToNot(HaveOccurred())
 
 	err = virtClient.CoreV1().ConfigMaps(caConfigMap.Namespace).Delete(context.Background(), caConfigMap.Name, metav1.DeleteOptions{})
 	Expect(err).ToNot(HaveOccurred())
+}
+
+// verifyDataEndpointRanges exercises the data endpoint without the offset and
+// length parameters, where it answers Range instead.
+func verifyDataEndpointRanges(pod *corev1.Pod, caCert, dataUrl string, offset, length int, expectedPattern string) {
+	curl := func(args ...string) string {
+		cmd := append([]string{"curl", "-s", "-L", "--cacert", caCert}, args...)
+		out, stderr, err := exec.ExecuteCommandOnPodWithResults(pod, pod.Spec.Containers[0].Name, cmd)
+		Expect(err).ToNot(HaveOccurred(), "curl failed: %s", stderr)
+
+		return out
+	}
+
+	// HTTP/2 carries header names in lower case, so the response is matched
+	// case insensitively.
+	curlRange := func(byteRange string) (code, downloaded, headers string) {
+		out := curl("-r", byteRange, "-D", "-", "-o", "/dev/null", "-w", "\n%{http_code} %{size_download}", dataUrl)
+
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		result := strings.Fields(lines[len(lines)-1])
+		Expect(result).To(HaveLen(2), "unexpected curl result in %q", out)
+
+		return result[0], result[1], strings.ToLower(out)
+	}
+
+	By("Curling a byte range of the Data endpoint")
+	code, downloaded, headers := curlRange("5-8")
+	Expect(code).To(Equal("206"))
+	Expect(downloaded).To(Equal("4"), "Should have downloaded exactly the requested range")
+	Expect(headers).To(ContainSubstring("content-range: bytes 5-8/"))
+
+	if expectedPattern != "" {
+		// The pattern is right aligned in the written section, so the last
+		// len(pattern) bytes of it are the pattern itself.
+		patternStart := offset + length - len(expectedPattern)
+		By("Curling the byte range holding the written pattern")
+		Expect(curl("-r", fmt.Sprintf("%d-%d", patternStart, patternStart+len(expectedPattern)-1), dataUrl)).
+			To(Equal(expectedPattern), "Ranged bytes should be the written pattern")
+	} else {
+		By("Verifying the ranged bytes match the section served by offset and length")
+		Expect(curl("-r", "5-8", dataUrl)).To(Equal(curl(dataUrl + "&offset=5&length=4")))
+	}
+
+	By("Curling a byte range beyond the end of the Data endpoint")
+	code, _, headers = curlRange("99999999999999-")
+	Expect(code).To(Equal("416"))
+	Expect(headers).To(ContainSubstring("content-range: bytes */"))
 }
 
 func verifyPullBackupLinks(links *backupv1.BackupLinks, includedVolumes []backupv1.BackupVolumeInfo) {
