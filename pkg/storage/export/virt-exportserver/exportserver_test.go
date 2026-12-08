@@ -1170,6 +1170,69 @@ var _ = Describe("exportserver", func() {
 			Expect(rec.Header().Get("Content-Range")).To(Equal("bytes */13"))
 		})
 
+		It("should serve a byte range", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
+			req.Header.Set("Range", "bytes=5-8")
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusPartialContent))
+			Expect(rec.Header().Get("Content-Range")).To(Equal("bytes 5-8/13"))
+			Expect(rec.Body.String()).To(Equal("cont"))
+		})
+
+		It("should serve the whole export for a multi-range request", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
+			req.Header.Set("Range", "bytes=0-3, 9-12")
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(rec.Body.String()).To(Equal("disk contents"))
+		})
+
+		It("should abort the response when reading a range fails", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents"), readErr: errors.New("read failed")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data", nil)
+			req.Header.Set("Range", "bytes=5-8")
+			rec := httptest.NewRecorder()
+
+			Expect(func() { server.backupDataHandler("disk0").ServeHTTP(rec, req) }).
+				To(PanicWith(http.ErrAbortHandler))
+		})
+
+		It("should let the query parameters take precedence over a range", func() {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
+
+			req := httptest.NewRequest(http.MethodGet, "/backup/data?offset=5&length=4", nil)
+			req.Header.Set("Range", "bytes=0-0")
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(rec.Body.String()).To(Equal("cont"))
+		})
+
+		DescribeTable("should answer HEAD with the length and no body", func(target string, expectedLength string) {
+			server.nbdSource = &fakeNBDSource{data: []byte("disk contents")}
+
+			req := httptest.NewRequest(http.MethodHead, target, nil)
+			rec := httptest.NewRecorder()
+			server.backupDataHandler("disk0").ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			Expect(rec.Header().Get("Content-Length")).To(Equal(expectedLength))
+			Expect(rec.Body.Len()).To(BeZero())
+		},
+			Entry("the whole export", "/backup/data", "13"),
+			Entry("a section", "/backup/data?offset=5&length=4", "4"),
+		)
+
 		DescribeTable("should return 400 for invalid query parameters", func(query string) {
 			req := httptest.NewRequest(http.MethodGet, "/backup/data?"+query, nil)
 			rec := httptest.NewRecorder()

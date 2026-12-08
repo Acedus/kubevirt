@@ -37,6 +37,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	gzip "github.com/klauspost/pgzip"
@@ -1066,7 +1067,7 @@ func (s *exportServer) backupMapHandler(backup export.BackupInfo) http.Handler {
 
 func (s *exportServer) backupDataHandler(exportName string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.Method != http.MethodGet {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
@@ -1105,13 +1106,46 @@ func (s *exportServer) backupDataHandler(exportName string) http.Handler {
 		defer reader.Close()
 
 		w.Header().Set("Content-Type", "application/octet-stream")
-		serveSection(w, reader, exportName, offset, length)
+
+		if query.Has("offset") || query.Has("length") {
+			serveSection(w, req, reader, exportName, offset, length)
+			return
+		}
+
+		// ServeContent serves several ranges from a goroutine it does not wait
+		// for, which would read the export after Close. RFC 9110 lets a server
+		// ignore the header instead.
+		if strings.Contains(req.Header.Get("Range"), ",") {
+			req.Header.Del("Range")
+		}
+
+		logged := &loggedReader{ReadSeeker: reader}
+		http.ServeContent(w, req, exportName, time.Time{}, logged)
+		if logged.err != nil {
+			log.Log.Reason(logged.err).Errorf("Failed to read export %s", exportName)
+			panic(http.ErrAbortHandler)
+		}
 	})
+}
+
+// loggedReader keeps the last read failure, which ServeContent discards.
+type loggedReader struct {
+	io.ReadSeeker
+	err error
+}
+
+func (r *loggedReader) Read(p []byte) (int, error) {
+	n, err := r.ReadSeeker.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		r.err = err
+	}
+
+	return n, err
 }
 
 // serveSection writes [offset, offset+length), or up to the end of the
 // export when length is zero.
-func serveSection(w http.ResponseWriter, reader io.ReadSeeker, exportName string, offset, length uint64) {
+func serveSection(w http.ResponseWriter, req *http.Request, reader io.ReadSeeker, exportName string, offset, length uint64) {
 	size, err := reader.Seek(0, io.SeekEnd)
 	if err != nil {
 		writeServerError(w, err, "Failed to size export %s", exportName)
@@ -1125,12 +1159,15 @@ func serveSection(w http.ResponseWriter, reader io.ReadSeeker, exportName string
 	if length == 0 || length > uint64(size)-offset {
 		length = uint64(size) - offset
 	}
+	w.Header().Set("Content-Length", strconv.FormatUint(length, 10))
+	if req.Method == http.MethodHead {
+		return
+	}
+
 	if _, err := reader.Seek(int64(offset), io.SeekStart); err != nil {
 		writeServerError(w, err, "Failed to seek export %s", exportName)
 		return
 	}
-
-	w.Header().Set("Content-Length", strconv.FormatUint(length, 10))
 	if _, err := io.CopyN(w, reader, int64(length)); err != nil {
 		log.Log.Reason(err).Errorf("Failed to read export %s", exportName)
 		panic(http.ErrAbortHandler)
