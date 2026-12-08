@@ -33,7 +33,7 @@ import (
 	"kubevirt.io/client-go/log"
 )
 
-const maxReadChunkSize uint64 = 256 * 1024
+const readWindowSize uint64 = 256 * 1024
 
 var ErrNotServing = errors.New("NBD server is not serving")
 
@@ -367,75 +367,6 @@ func mapExtents(ctx context.Context, blockStatus blockStatusFn, handler mapHandl
 	}
 }
 
-type readChunk struct {
-	offset uint64
-	length uint64
-}
-
-func computeChunks(offset, length, chunkSize uint64) []readChunk {
-	chunks := make([]readChunk, 0, (length+chunkSize-1)/chunkSize)
-	for remaining := length; remaining > 0; {
-		size := chunkSize
-		if remaining < size {
-			size = remaining
-		}
-		chunks = append(chunks, readChunk{offset: offset, length: size})
-		offset += size
-		remaining -= size
-	}
-	return chunks
-}
-
-// Read copies [offset, offset+length) of the export into w, in chunks of at
-// most maxReadChunkSize. A zero length reads up to the end of the export.
-func (c *NBDClient) Read(ctx context.Context, exportName string, offset, length uint64, w io.Writer) error {
-	l, err := libnbd.Create()
-	if err != nil {
-		return fmt.Errorf("failed to create libnbd handle: %w", err)
-	}
-	defer l.Close()
-
-	if err := c.connect(l, exportName); err != nil {
-		return err
-	}
-
-	size, err := l.GetSize()
-	if err != nil {
-		return fmt.Errorf("failed to get export size: %w", err)
-	}
-	length, err = clampLength(offset, length, size)
-	if err != nil {
-		return err
-	}
-
-	pread := func(buf []byte, offset uint64) error {
-		return l.Pread(buf, offset, nil)
-	}
-
-	return readChunks(ctx, pread, w, computeChunks(offset, length, maxReadChunkSize))
-}
-
-type preadFn func(buf []byte, offset uint64) error
-
-// readChunks copies the chunks into w, reusing one buffer across them.
-func readChunks(ctx context.Context, pread preadFn, w io.Writer, chunks []readChunk) error {
-	buf := make([]byte, maxReadChunkSize)
-	for _, chunk := range chunks {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		b := buf[:chunk.length]
-		if err := pread(b, chunk.offset); err != nil {
-			return fmt.Errorf("pread failed at offset %d: %w", chunk.offset, err)
-		}
-		if _, err := w.Write(b); err != nil {
-			return fmt.Errorf("failed to write chunk at offset %d: %w", chunk.offset, err)
-		}
-	}
-
-	return nil
-}
-
 type reader struct {
 	ctx        context.Context
 	handle     *libnbd.Libnbd
@@ -447,6 +378,8 @@ type reader struct {
 	windowOff  uint64
 	windowLen  uint64
 }
+
+type preadFn func(buf []byte, offset uint64) error
 
 func newReader(ctx context.Context, pread preadFn, size, windowSize uint64) *reader {
 	return &reader{
@@ -477,7 +410,7 @@ func (c *NBDClient) Open(ctx context.Context, exportName string) (io.ReadSeekClo
 	pread := func(buf []byte, offset uint64) error {
 		return l.Pread(buf, offset, nil)
 	}
-	r := newReader(ctx, pread, size, maxReadChunkSize)
+	r := newReader(ctx, pread, size, readWindowSize)
 	r.handle = l
 
 	return r, nil

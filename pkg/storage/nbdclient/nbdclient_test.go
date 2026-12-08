@@ -20,7 +20,6 @@
 package nbdclient
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -83,40 +82,6 @@ var _ = Describe("NBDClient", func() {
 			Entry("with offset equals size", uint64(1024), uint64(0), uint64(1024)),
 			Entry("with offset beyond size", uint64(2000), uint64(10), uint64(1024)),
 		)
-	})
-
-	Context("computeChunks", func() {
-		It("should produce a single chunk when length <= chunkSize", func() {
-			chunks := computeChunks(0, 100, 256)
-			Expect(chunks).To(HaveLen(1))
-			Expect(chunks[0]).To(Equal(readChunk{offset: 0, length: 100}))
-		})
-
-		It("should split length evenly into multiple chunks", func() {
-			chunks := computeChunks(0, 1024, 256)
-			Expect(chunks).To(HaveLen(4))
-			for i, c := range chunks {
-				Expect(c.offset).To(Equal(uint64(i * 256)))
-				Expect(c.length).To(Equal(uint64(256)))
-			}
-		})
-
-		It("should handle a remainder in the last chunk", func() {
-			chunks := computeChunks(0, 300, 256)
-			Expect(chunks).To(HaveLen(2))
-			Expect(chunks[0]).To(Equal(readChunk{offset: 0, length: 256}))
-			Expect(chunks[1]).To(Equal(readChunk{offset: 256, length: 44}))
-		})
-
-		It("should respect a non-zero starting offset", func() {
-			chunks := computeChunks(512, 256, 256)
-			Expect(chunks).To(HaveLen(1))
-			Expect(chunks[0]).To(Equal(readChunk{offset: 512, length: 256}))
-		})
-
-		It("should return no chunks for zero length", func() {
-			Expect(computeChunks(0, 0, 256)).To(BeEmpty())
-		})
 	})
 
 	flushed := func(handler mapHandler) Extent {
@@ -568,47 +533,6 @@ var _ = Describe("NBDClient", func() {
 		})
 	})
 
-	Context("readChunks", func() {
-		fill := func(buf []byte, offset uint64) error {
-			for i := range buf {
-				buf[i] = byte(offset)
-			}
-			return nil
-		}
-		chunks := []readChunk{{offset: 0, length: 4}, {offset: 4, length: 4}}
-
-		It("should write the chunks in order", func() {
-			var out bytes.Buffer
-
-			Expect(readChunks(context.Background(), fill, &out, chunks)).To(Succeed())
-
-			Expect(out.Bytes()).To(Equal([]byte{0, 0, 0, 0, 4, 4, 4, 4}))
-		})
-
-		It("should return an error when pread fails", func() {
-			failing := func([]byte, uint64) error { return errors.New("disk error") }
-
-			err := readChunks(context.Background(), failing, io.Discard, chunks)
-
-			Expect(err).To(MatchError(ContainSubstring("pread failed at offset 0")))
-		})
-
-		It("should return an error when the write fails", func() {
-			err := readChunks(context.Background(), fill, failingWriter{}, chunks)
-
-			Expect(err).To(MatchError(ContainSubstring("failed to write chunk at offset 0")))
-		})
-
-		It("should stop when the context is canceled", func() {
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			var out bytes.Buffer
-
-			Expect(readChunks(ctx, fill, &out, chunks)).To(MatchError(context.Canceled))
-
-			Expect(out.Len()).To(BeZero())
-		})
-	})
 	Context("Reader", func() {
 		type preadCall struct {
 			offset uint64
@@ -741,7 +665,3 @@ var _ = Describe("NBDClient", func() {
 		})
 	})
 })
-
-type failingWriter struct{}
-
-func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stream closed") }
