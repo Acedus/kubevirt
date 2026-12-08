@@ -1122,8 +1122,7 @@ func (s *exportServer) backupDataHandler(exportName string) http.Handler {
 		logged := &loggedReader{ReadSeeker: reader}
 		http.ServeContent(w, req, exportName, time.Time{}, logged)
 		if logged.err != nil {
-			log.Log.Reason(logged.err).Errorf("Failed to read export %s", exportName)
-			panic(http.ErrAbortHandler)
+			abortResponse(req, exportName, logged.err, logged.err)
 		}
 	})
 }
@@ -1168,10 +1167,23 @@ func serveSection(w http.ResponseWriter, req *http.Request, reader io.ReadSeeker
 		writeServerError(w, err, "Failed to seek export %s", exportName)
 		return
 	}
-	if _, err := io.CopyN(w, reader, int64(length)); err != nil {
-		log.Log.Reason(err).Errorf("Failed to read export %s", exportName)
-		panic(http.ErrAbortHandler)
+	logged := &loggedReader{ReadSeeker: reader}
+	if _, err := io.CopyN(w, logged, int64(length)); err != nil {
+		abortResponse(req, exportName, logged.err, err)
 	}
+}
+
+// abortResponse drops a response that is already short of the Content-Length it
+// declared. Only a read that failed while the request was still live is the
+// export's fault; a dropped client or a failed write is not.
+func abortResponse(req *http.Request, exportName string, readErr, cause error) {
+	if readErr != nil && req.Context().Err() == nil {
+		log.Log.Reason(readErr).Errorf("Failed to read export %s", exportName)
+	} else {
+		log.Log.Reason(cause).V(3).Infof("Response for export %s ended early", exportName)
+	}
+
+	panic(http.ErrAbortHandler)
 }
 
 func writeServerError(w http.ResponseWriter, err error, format string, args ...any) {
