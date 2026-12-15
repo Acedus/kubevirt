@@ -21,6 +21,8 @@ package virtwrap
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -30,90 +32,19 @@ import (
 	v1 "kubevirt.io/api/core/v1"
 	api2 "kubevirt.io/client-go/api"
 
-	virtpointer "kubevirt.io/kubevirt/pkg/pointer"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/api"
-	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/disksource"
 	"kubevirt.io/kubevirt/pkg/virt-launcher/virtwrap/testing"
 )
 
-const (
-	existingFilePath    = "/dev/null"
-	nonExistingFilePath = "/disks/disk.img"
-)
-
-var _ = Describe("getBlockResizeArgs", func() {
-	const (
-		gb          = 1024 * 1024 * 1024
-		fakePercent = v1.Percent("0.05")
-	)
-
-	It("should let libvirt infer size for direct block device (LUKS-safe)", func() {
-		disk := api.Disk{
-			Source: api.DiskSource{Dev: "/dev/vda"},
-			Alias:  api.NewUserDefinedAlias("test-disk"),
-		}
-		ds := disksource.Resolve(disk)
-		rszArgs, ok := getBlockResizeArgs(disk, ds)
-		Expect(ok).To(BeTrue())
-		Expect(rszArgs.size).To(Equal(uint64(0)))
-		Expect(rszArgs.flags).To(Equal(libvirt.DOMAIN_BLOCK_RESIZE_BYTES | libvirt.DOMAIN_BLOCK_RESIZE_CAPACITY))
-	})
-
-	It("should return false for overlay on block with no disk info", func() {
-		disk := api.Disk{
-			Source: api.DiskSource{
-				File:      "/test/overlay.qcow2",
-				DataStore: &api.DataStore{Type: "block", Source: &api.DiskSource{Dev: "/dev/vda"}},
-			},
-			Alias: api.NewUserDefinedAlias("test-disk"),
-		}
-		ds := disksource.Resolve(disk)
-		_, ok := getBlockResizeArgs(disk, ds)
-		Expect(ok).To(BeFalse())
-	})
-
-	It("should return possibleGuestSize for file backed disk", func() {
-		disk := api.Disk{
-			FilesystemOverhead: virtpointer.P(fakePercent),
-			Capacity:           virtpointer.P(int64(2 * gb)),
-			Source:             api.DiskSource{File: existingFilePath},
-			Alias:              api.NewUserDefinedAlias("test-disk"),
-		}
-		ds := disksource.Resolve(disk)
-		rszArgs, ok := getBlockResizeArgs(disk, ds)
-		Expect(ok).To(BeTrue())
-		Expect(rszArgs.size).To(BeNumerically(">", 0))
-		Expect(rszArgs.flags).To(Equal(libvirt.DOMAIN_BLOCK_RESIZE_BYTES))
-	})
-
-	It("should return false for file backed disk when source does not exist", func() {
-		disk := api.Disk{
-			FilesystemOverhead: virtpointer.P(fakePercent),
-			Capacity:           virtpointer.P(int64(2 * gb)),
-			Source:             api.DiskSource{File: nonExistingFilePath},
-			Alias:              api.NewUserDefinedAlias("test-disk"),
-		}
-		ds := disksource.Resolve(disk)
-		_, ok := getBlockResizeArgs(disk, ds)
-		Expect(ok).To(BeFalse())
-	})
-
-	It("should return false for file backed disk without capacity", func() {
-		disk := api.Disk{
-			Source: api.DiskSource{File: existingFilePath},
-			Alias:  api.NewUserDefinedAlias("test-disk"),
-		}
-		ds := disksource.Resolve(disk)
-		_, ok := getBlockResizeArgs(disk, ds)
-		Expect(ok).To(BeFalse())
-	})
-})
+const nonExistingFilePath = "/disks/disk.img"
 
 var _ = Describe("expandDisksOnline", func() {
 	var (
 		ctrl        *gomock.Controller
 		mockLibvirt *testing.Libvirt
 		manager     *LibvirtDomainManager
+		devicePath  string
+		imagePath   string
 	)
 
 	const gb = 1024 * 1024 * 1024
@@ -135,15 +66,20 @@ var _ = Describe("expandDisksOnline", func() {
 		manager = &LibvirtDomainManager{
 			guestDiskSizes: map[string]int64{},
 		}
+		devicePath = filepath.Join(GinkgoT().TempDir(), "device")
+		Expect(os.WriteFile(devicePath, nil, 0o600)).To(Succeed())
+		Expect(os.Truncate(devicePath, 2*gb)).To(Succeed())
+		imagePath = filepath.Join(GinkgoT().TempDir(), "disk.img")
+		Expect(os.WriteFile(imagePath, nil, 0o600)).To(Succeed())
 	})
 
-	It("should seed map with PVC capacity on first sync without calling BlockResize", func() {
+	It("should not resize a disk that has its volume's size on first sync", func() {
 		capacity := int64(2 * gb)
 		domain := &api.Domain{
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &capacity,
 					}},
@@ -151,6 +87,33 @@ var _ = Describe("expandDisksOnline", func() {
 			},
 		}
 		vmi := pvcBackedVMI("disk0")
+
+		mockLibvirt.DomainEXPECT().GetBlockInfo(devicePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 2 * gb}, nil)
+
+		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+
+		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
+	})
+
+	It("should resize a disk that is smaller than its volume on first sync", func() {
+		capacity := int64(2 * gb)
+		domain := &api.Domain{
+			Spec: api.DomainSpec{
+				Devices: api.Devices{
+					Disks: []api.Disk{{
+						Source:   api.DiskSource{Dev: devicePath},
+						Alias:    api.NewUserDefinedAlias("disk0"),
+						Capacity: &capacity,
+					}},
+				},
+			},
+		}
+		vmi := pvcBackedVMI("disk0")
+
+		mockLibvirt.DomainEXPECT().GetBlockInfo(devicePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 1 * gb}, nil)
+		mockLibvirt.DomainEXPECT().BlockResize(devicePath, uint64(2*gb), libvirt.DOMAIN_BLOCK_RESIZE_BYTES).Return(nil)
 
 		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
 
@@ -165,7 +128,7 @@ var _ = Describe("expandDisksOnline", func() {
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &capacity,
 					}},
@@ -177,20 +140,16 @@ var _ = Describe("expandDisksOnline", func() {
 		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
 	})
 
-	// Verifies that for block devices we pass size=0 with DOMAIN_BLOCK_RESIZE_CAPACITY
-	// so libvirt infers the real device size. This is required for LUKS-encrypted volumes
-	// where PVC capacity includes the 16MiB LUKS header.
-	// See https://github.com/kubevirt/kubevirt/pull/16366
-	It("should call BlockResize with size 0 when block device capacity changes (LUKS-safe)", func() {
+	It("should resize a block-backed disk to the size of its device, not of its volume", func() {
 		oldCapacity := int64(1 * gb)
-		newCapacity := int64(2 * gb)
+		newCapacity := int64(2*gb + 16<<20)
 		manager.guestDiskSizes["disk0"] = oldCapacity
 
 		domain := &api.Domain{
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &newCapacity,
 					}},
@@ -199,8 +158,35 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
-		mockLibvirt.DomainEXPECT().BlockResize("/dev/vda", uint64(0),
-			libvirt.DOMAIN_BLOCK_RESIZE_BYTES|libvirt.DOMAIN_BLOCK_RESIZE_CAPACITY).Times(1).Return(nil)
+		mockLibvirt.DomainEXPECT().GetBlockInfo(devicePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 1 * gb}, nil)
+		mockLibvirt.DomainEXPECT().BlockResize(devicePath, uint64(2*gb), libvirt.DOMAIN_BLOCK_RESIZE_BYTES).Return(nil)
+
+		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+
+		Expect(manager.guestDiskSizes["disk0"]).To(Equal(newCapacity))
+	})
+
+	It("should not resize a disk that already has its volume's size when capacity changes", func() {
+		oldCapacity := int64(1 * gb)
+		newCapacity := int64(2 * gb)
+		manager.guestDiskSizes["disk0"] = oldCapacity
+
+		domain := &api.Domain{
+			Spec: api.DomainSpec{
+				Devices: api.Devices{
+					Disks: []api.Disk{{
+						Source:   api.DiskSource{Dev: devicePath},
+						Alias:    api.NewUserDefinedAlias("disk0"),
+						Capacity: &newCapacity,
+					}},
+				},
+			},
+		}
+		vmi := pvcBackedVMI("disk0")
+
+		mockLibvirt.DomainEXPECT().GetBlockInfo(devicePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 2 * gb}, nil)
 
 		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
 
@@ -216,7 +202,7 @@ var _ = Describe("expandDisksOnline", func() {
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &newCapacity,
 					}},
@@ -239,7 +225,7 @@ var _ = Describe("expandDisksOnline", func() {
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &newCapacity,
 					}},
@@ -248,6 +234,8 @@ var _ = Describe("expandDisksOnline", func() {
 		}
 		vmi := pvcBackedVMI("disk0")
 
+		mockLibvirt.DomainEXPECT().GetBlockInfo(devicePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 1 * gb}, nil)
 		mockLibvirt.DomainEXPECT().BlockResize(gomock.Any(), gomock.Any(), gomock.Any()).
 			Times(1).Return(fmt.Errorf("resize failed"))
 
@@ -256,15 +244,64 @@ var _ = Describe("expandDisksOnline", func() {
 		Expect(manager.guestDiskSizes["disk0"]).To(Equal(oldCapacity))
 	})
 
-	It("should track PVC capacity for file-backed disks", func() {
+	It("should not shrink a file-backed disk", func() {
 		capacity := int64(42 * gb)
 		domain := &api.Domain{
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						FilesystemOverhead: virtpointer.P(v1.Percent("0.05")),
+						FilesystemOverhead: new(v1.Percent("0.05")),
 						Capacity:           &capacity,
-						Source:             api.DiskSource{File: existingFilePath},
+						Source:             api.DiskSource{File: imagePath},
+						Alias:              api.NewUserDefinedAlias("disk0"),
+					}},
+				},
+			},
+		}
+		vmi := pvcBackedVMI("disk0")
+
+		mockLibvirt.DomainEXPECT().GetBlockInfo(imagePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: uint64(capacity)}, nil)
+
+		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+
+		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
+	})
+
+	It("should resize a file-backed disk that is smaller than its volume allows", func() {
+		capacity := int64(42 * gb)
+		domain := &api.Domain{
+			Spec: api.DomainSpec{
+				Devices: api.Devices{
+					Disks: []api.Disk{{
+						FilesystemOverhead: new(v1.Percent("0.05")),
+						Capacity:           &capacity,
+						Source:             api.DiskSource{File: imagePath},
+						Alias:              api.NewUserDefinedAlias("disk0"),
+					}},
+				},
+			},
+		}
+		vmi := pvcBackedVMI("disk0")
+
+		mockLibvirt.DomainEXPECT().GetBlockInfo(imagePath, uint32(0)).
+			Return(&libvirt.DomainBlockInfo{Capacity: 1}, nil)
+		mockLibvirt.DomainEXPECT().BlockResize(imagePath, gomock.Not(uint64(0)), libvirt.DOMAIN_BLOCK_RESIZE_BYTES).Return(nil)
+
+		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
+
+		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
+	})
+
+	It("should leave a disk whose backing is not there yet for a later sync", func() {
+		capacity := int64(2 * gb)
+		domain := &api.Domain{
+			Spec: api.DomainSpec{
+				Devices: api.Devices{
+					Disks: []api.Disk{{
+						FilesystemOverhead: new(v1.Percent("0.05")),
+						Capacity:           &capacity,
+						Source:             api.DiskSource{File: nonExistingFilePath},
 						Alias:              api.NewUserDefinedAlias("disk0"),
 					}},
 				},
@@ -274,7 +311,7 @@ var _ = Describe("expandDisksOnline", func() {
 
 		manager.expandDisksOnline(mockLibvirt.VirtDomain, domain, vmi)
 
-		Expect(manager.guestDiskSizes["disk0"]).To(Equal(capacity))
+		Expect(manager.guestDiskSizes).ToNot(HaveKey("disk0"))
 	})
 
 	It("should skip disks without PVC backing", func() {
@@ -283,7 +320,7 @@ var _ = Describe("expandDisksOnline", func() {
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source:   api.DiskSource{Dev: "/dev/vda"},
+						Source:   api.DiskSource{Dev: devicePath},
 						Alias:    api.NewUserDefinedAlias("disk0"),
 						Capacity: &capacity,
 					}},
@@ -302,7 +339,7 @@ var _ = Describe("expandDisksOnline", func() {
 			Spec: api.DomainSpec{
 				Devices: api.Devices{
 					Disks: []api.Disk{{
-						Source: api.DiskSource{Dev: "/dev/vda"},
+						Source: api.DiskSource{Dev: devicePath},
 						Alias:  api.NewUserDefinedAlias("disk0"),
 					}},
 				},
